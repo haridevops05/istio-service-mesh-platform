@@ -1,0 +1,209 @@
+# ============================================================
+# Istio Traffic Management Configuration
+# Author: Hari Krishna S | Senior DevOps Engineer
+# ============================================================
+
+# ─────────────────────────────────────────────────────────────
+# Gateway - Entry point for external traffic
+# ─────────────────────────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: production-gateway
+  namespace: production
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 443
+        name: https
+        protocol: HTTPS
+      tls:
+        mode: SIMPLE
+        credentialName: production-tls-cert
+      hosts:
+        - "app.harikrishna.dev"
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      tls:
+        httpsRedirect: true
+      hosts:
+        - "app.harikrishna.dev"
+---
+
+# ─────────────────────────────────────────────────────────────
+# VirtualService - Canary Deployment (90/10 split)
+# ─────────────────────────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: backend-service-canary
+  namespace: production
+spec:
+  hosts:
+    - backend-service
+  gateways:
+    - production-gateway
+    - mesh
+  http:
+    # Header-based routing for testing
+    - match:
+        - headers:
+            x-canary:
+              exact: "true"
+      route:
+        - destination:
+            host: backend-service
+            subset: v2
+          weight: 100
+
+    # Traffic split - 90% stable / 10% canary
+    - route:
+        - destination:
+            host: backend-service
+            subset: v1
+          weight: 90
+        - destination:
+            host: backend-service
+            subset: v2
+          weight: 10
+      retries:
+        attempts: 3
+        perTryTimeout: 5s
+        retryOn: gateway-error,connect-failure,refused-stream
+      timeout: 30s
+---
+
+# ─────────────────────────────────────────────────────────────
+# VirtualService - Blue-Green Deployment
+# ─────────────────────────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: backend-service-bluegreen
+  namespace: production
+spec:
+  hosts:
+    - backend-service-bg
+  http:
+    # Currently serving BLUE (stable)
+    # Switch to GREEN by changing weight to 100
+    - route:
+        - destination:
+            host: backend-service-bg
+            subset: blue
+          weight: 100
+        - destination:
+            host: backend-service-bg
+            subset: green
+          weight: 0
+---
+
+# ─────────────────────────────────────────────────────────────
+# DestinationRule - Load balancing + Circuit Breaker
+# ─────────────────────────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: backend-service-dr
+  namespace: production
+spec:
+  host: backend-service
+  trafficPolicy:
+    loadBalancer:
+      simple: LEAST_CONN
+    connectionPool:
+      tcp:
+        maxConnections: 100
+        connectTimeout: 30ms
+      http:
+        http1MaxPendingRequests: 100
+        http2MaxRequests: 1000
+        maxRetries: 3
+    # Circuit Breaker Configuration
+    outlierDetection:
+      consecutive5xxErrors: 3
+      interval: 30s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+      minHealthPercent: 30
+  subsets:
+    - name: v1
+      labels:
+        version: v1
+      trafficPolicy:
+        loadBalancer:
+          simple: ROUND_ROBIN
+    - name: v2
+      labels:
+        version: v2
+---
+
+# ─────────────────────────────────────────────────────────────
+# PeerAuthentication - Enforce mTLS
+# ─────────────────────────────────────────────────────────────
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: enforce-mtls
+  namespace: production
+spec:
+  mtls:
+    mode: STRICT
+---
+
+# ─────────────────────────────────────────────────────────────
+# AuthorizationPolicy - Zero Trust Access Control
+# ─────────────────────────────────────────────────────────────
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: backend-service-authz
+  namespace: production
+spec:
+  selector:
+    matchLabels:
+      app: backend-service
+  action: ALLOW
+  rules:
+    # Only allow frontend to call backend
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/production/sa/frontend-sa
+      to:
+        - operation:
+            methods: ["GET", "POST"]
+            paths: ["/api/*"]
+---
+
+# ─────────────────────────────────────────────────────────────
+# VirtualService - Fault Injection (Testing only)
+# ─────────────────────────────────────────────────────────────
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: backend-service-chaos
+  namespace: staging
+spec:
+  hosts:
+    - backend-service
+  http:
+    - fault:
+        # Inject 5 second delay to 10% of requests
+        delay:
+          percentage:
+            value: 10
+          fixedDelay: 5s
+        # Inject 500 error to 5% of requests
+        abort:
+          percentage:
+            value: 5
+          httpStatus: 500
+      route:
+        - destination:
+            host: backend-service
+            subset: v1
